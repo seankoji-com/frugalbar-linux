@@ -1,17 +1,20 @@
 """B2 Mint Ledger: native GTK widgets, original FrugalBar vendor artwork."""
 import collections
-from decimal import Decimal
-from pathlib import Path
 import threading
 import time
+from decimal import Decimal
+from pathlib import Path
 
 import gi
+
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gio, GLib, Gdk, GdkPixbuf, Pango
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from . import __version__, config, secretstore
 from .engine import Engine
 from .models import countdown, tray_reading, urgency
+from .settings import Settings
 from .tray import Tray
 
 ASSETS = Path(__file__).with_name("assets")
@@ -118,6 +121,8 @@ class Ledger(Gtk.Application):
         if not demo:
             from . import providers
             self.engine = Engine(providers.fetch, providers.definitions())
+            self.changes = Settings(self.engine, self.history, self.preferences,
+                                    self.schedule_edit, self.changed)
         else:
             from .demo import snapshots
             self.demo_data = snapshots(time.time())
@@ -203,7 +208,7 @@ class Ledger(Gtk.Application):
     def stop(self):
         self.stopping = True
         if not self.demo:
-            self.engine.stopped.set()
+            self.engine.stop()
         if self.timer:
             GLib.source_remove(self.timer)
         if self.tray:
@@ -224,24 +229,35 @@ class Ledger(Gtk.Application):
         self.render()
         return not self.stopping
 
-    def refresh(self, manual=False):
+    @staticmethod
+    def schedule_edit(task):
+        job, done = task
+        def work():
+            GLib.idle_add(done, job())
+        threading.Thread(target=work, daemon=True).start()
+
+    def changed(self, keys):
+        self.render()
+        self.refresh(only=keys)
+
+    def refresh(self, manual=False, only=None):
         if self.busy or self.stopping:
             return
         if self.demo:
             self.last_attempt = time.time()
             self.render()
             return
-        now = time.time()
-        deadlines = self.engine.next_manual if manual else self.engine.next_poll
-        if not any(now >= deadlines.get(key, 0) for key, _ in self.engine.definitions):
+        due = self.engine.due(manual, only)
+        if not due:
             return
+        self.changes.pending.difference_update(due)
         self.busy = True
         self.refresh_button.set_sensitive(False)
         self.checked.set_text("Refreshing…")
         discover = bool(self.preferences.get("discover"))
         def work():
             try:
-                self.engine.refresh(manual=manual, discover=discover)
+                self.engine.refresh(due=due, discover=discover)
             finally:
                 GLib.idle_add(self.refreshed)
         threading.Thread(target=work, daemon=True).start()
@@ -253,13 +269,15 @@ class Ledger(Gtk.Application):
         self.last_attempt = time.time()
         self.refresh_button.set_sensitive(True)
         self.render()
+        if self.changes.pending:
+            self.changes.refresh_pending()
         return False
 
     def render(self):
         if self.stopping or not self.window:
             return
         now = time.time()
-        snapshots = self.demo_data if self.demo else list(self.engine.snapshots.values())
+        snapshots = self.demo_data if self.demo else self.engine.readings()
         for child in self.content.get_children():
             self.content.remove(child)
         visible = [s for s in snapshots if self.preferences.get("show_unconfigured")
@@ -438,6 +456,7 @@ class Ledger(Gtk.Application):
             result.set_text("Secret Service helper missing. Install libsecret-tools with apt, or libsecret with Homebrew. CLI discovery and environment keys still work.")
         save.set_sensitive(secretstore.available() and not self.demo)
         clear.set_sensitive(secretstore.available() and not self.demo)
+        closed = False
         def store(remove=False):
             provider = selector.get_active_id()
             value = "" if remove else entry.get_text().strip()
@@ -447,34 +466,25 @@ class Ledger(Gtk.Application):
             save.set_sensitive(False)
             clear.set_sensitive(False)
             result.set_text("Waiting for the desktop keyring…")
-            def work():
-                okay = secretstore.save_secret(provider, value)
-                def done():
-                    result.set_text("Saved key removed." if okay and remove else "Key saved." if okay else "Keyring operation failed or timed out. Unlock your login keyring and try again.")
-                    save.set_sensitive(True)
-                    clear.set_sensitive(True)
-                    if not self.demo:
-                        self.history.clear()
-                        self.engine.credentials_changed()
-                        self.refresh(True)
-                    return False
-                GLib.idle_add(done)
-            threading.Thread(target=work, daemon=True).start()
+            def done(okay):
+                if closed:
+                    return
+                result.set_text("Saved key removed." if okay and remove else "Key saved." if okay else "Keyring operation failed or timed out. Unlock your login keyring and try again.")
+                save.set_sensitive(True)
+                clear.set_sensitive(True)
+            self.changes.store(provider, value, done)
         save.connect("clicked", lambda *_: store())
         clear.connect("clicked", lambda *_: store(True))
         dialog.show_all()
         dialog.run()
-        if not self.demo:
-            self.preferences = {"discover": discover.get_active(), "show_unconfigured": show.get_active()}
+        closed = True
+        if not self.demo and not self.stopping:
             try:
-                config.save(self.preferences)
-                config.set_autostart(startup.get_active())
-                self.history.clear()
-                self.engine.credentials_changed()
+                self.changes.preferences(discover.get_active(), show.get_active(), startup.get_active())
             except OSError:
                 error = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=Gtk.MessageType.ERROR,
                                           buttons=Gtk.ButtonsType.CLOSE, text="Could not save desktop preferences.")
                 error.run()
                 error.destroy()
         dialog.destroy()
-        self.refresh(True)
+        self.render()

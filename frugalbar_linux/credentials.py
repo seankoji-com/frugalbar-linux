@@ -5,14 +5,15 @@ only when discovery is enabled. No credential value is included in diagnostics.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import time
-from dataclasses import dataclass, field
 from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
 
 ENV_KEYS = {
     'claude': ('CLAUDE_CODE_OAUTH_TOKEN', 'FRUGALBAR_CLAUDE_TOKEN'),
@@ -47,6 +48,19 @@ class Credential:
     profile: str = ''
 
 
+CLI_PROVIDERS = frozenset({
+    'claude', 'openai', 'opencode', 'openrouter', 'deepseek', 'copilot',
+    'githubRest', 'githubGraphql', 'commandcode', 'grok', 'clinepass', 'kiro',
+})
+
+
+def fingerprint(credential):
+    if credential is None:
+        return ''
+    raw = f"{credential.token}\x00{credential.account}\x00{credential.profile}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def text(value):
     return value.strip() if isinstance(value, str) else ''
 
@@ -72,7 +86,7 @@ def _gh_token():
         return ''
 
 
-def resolve(provider, *, discover=False, environment=None, home=None):
+def resolve(provider, *, discover=False, environment=None, home=None, strict=False):
     env = os.environ if environment is None else environment
     root = Path.home() if home is None else Path(home)
     for key in ENV_KEYS.get(provider, ()):
@@ -83,14 +97,14 @@ def resolve(provider, *, discover=False, environment=None, home=None):
     # Explicitly injected fixture roots never consult the real desktop keyring.
     if environment is None and home is None:
         from .secretstore import read_secret
-        token = read_secret(provider)
+        token = read_secret(provider, strict=strict)
         if not token and provider in ('antigravityClaude', 'antigravityArgon'):
-            token = read_secret('gemini')
+            token = read_secret('gemini', strict=strict)
         if token:
             return Credential(token, 'Desktop keyring',
                               account=text(env.get('FRUGALBAR_CODEX_ACCOUNT_ID')),
                               profile=text(env.get('FRUGALBAR_KIRO_PROFILE_ARN')))
-    if not discover:
+    if not discover or provider not in CLI_PROVIDERS:
         return None
     data_root = Path(env.get('XDG_DATA_HOME') or root / '.local/share')
     config_root = Path(env.get('XDG_CONFIG_HOME') or root / '.config')

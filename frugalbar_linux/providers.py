@@ -5,17 +5,16 @@ Each independently metered pool stays separate; unknown data yields no gauge.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 import math
-import hashlib
 import re
 import time
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
-from .credentials import CredentialReadError, resolve, text
+from . import batch
+from .credentials import CredentialReadError, fingerprint, resolve, text
 from .http import FetchError, request
 from .models import Balance, Snapshot, Window
-from . import batch
 
 _DEFINITIONS = (
     ('claude', 'Claude Code'), ('openai', 'Codex'),
@@ -369,7 +368,7 @@ def fetch(provider, *, discover=False):
     if credential is None:
         return Snapshot(provider, name, state='not_configured',
                         message='Add a credential in Settings or enable local CLI discovery.')
-    identity = hashlib.sha256((credential.token + '\x00' + credential.account + '\x00' + credential.profile).encode()).hexdigest()
+    identity = fingerprint(credential)
     try:
         if provider in ('gemini', 'antigravityClaude', 'antigravityArgon'):
             windows, balances, plan = _google(provider, credential)
