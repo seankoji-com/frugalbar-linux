@@ -23,7 +23,9 @@ class PollTests(unittest.TestCase):
         self.assertEqual(retained.windows[0].used, .8)
         self.assertEqual(retained.measured_at, 1000)
         self.assertTrue(retained.stale)
-        self.assertEqual(tray_reading([retained], self.now)[0], "FrugalBar")
+        # The failed read cannot refund usage, so the low warning stands, marked as old.
+        self.assertEqual(tray_reading([retained], self.now)[0::2], ("Claude 20%?", "warning"))
+        self.assertEqual(tray_reading([retained], 2000)[0::2], ("FrugalBar", "unknown"))
 
     def test_vendor_cooldown_and_manual_floor_are_independent(self):
         self.value = Snapshot("claude", "Claude", state="rate_limited", retry_at=2000)
@@ -83,15 +85,15 @@ class DisplaySemantics(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 Window("5H", value)
 
-    def test_tray_excludes_spent_stale_balances_and_developer_rates(self):
+    def test_tray_names_spent_and_excludes_healthy_stale_balances_and_developer_rates(self):
         values = [Snapshot("claude", "Claude", (Window("5H", .82),)),
-                  Snapshot("openai", "Codex", (Window("WK", .99),), stale=True),
+                  Snapshot("openai", "Codex", (Window("WK", .5),), stale=True),
                   Snapshot("gemini", "Gemini", (Window("5H", 1),)),
                   Snapshot("githubRest", "GitHub", (Window("1H", .98),)),
                   Snapshot("deepseek", "DeepSeek", balances=(Balance("10.01", "USD"),))]
         title, tooltip, level = tray_reading(values, 1000)
-        self.assertEqual(title, "5H 18%")
-        self.assertIn("Claude", tooltip)
+        self.assertEqual(title, "Gemini out · Claude 18%")
+        self.assertEqual(tooltip.splitlines(), ["Gemini · 5H · used up · reset not published", "Claude · 5H · 18% left"])
         self.assertEqual(level, "critical")
 
     def test_pace_requires_both_published_length_and_future_reset(self):
