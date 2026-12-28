@@ -1,6 +1,6 @@
 """The tray must be right at the moment a limit runs out (playtest round 1)."""
-from dataclasses import replace
 import unittest
+from dataclasses import replace
 
 from frugalbar_linux import providers
 from frugalbar_linux.models import Snapshot, Window, tray_reading
@@ -79,6 +79,14 @@ class SpentLimits(unittest.TestCase):
                 self.assertEqual(tray_reading([row], NOW)[0].split(" · ")[0], "OpenCode out?")
                 self.assertEqual(tray_reading([row], NOW + 30 * 60)[2], "unknown")
 
+    def test_old_blanket_flag_with_no_reset_is_dropped_after_one_full_window(self):
+        for used in (1, .98):
+            row = Snapshot("opencode", "OpenCode Go", (Window("5H", used, None, 5 * HOUR, blocked=True),
+                           Window("MO", .3, NOW + 400 * HOUR, blocked=True)), stale=True, measured_at=NOW)
+            with self.subTest(used=used):
+                self.assertEqual(tray_reading([row], NOW + 4 * HOUR)[0], "OpenCode out?")
+                self.assertEqual(tray_reading([row], NOW + 6 * HOUR)[2], "unknown")
+
     def test_copilot_counts_as_one_service_and_is_not_its_own_alternative(self):
         both = Snapshot("copilot", "GitHub Copilot", (Window("MO", 1, NOW + HOUR, detail="Premium"),
                         Window("MO", 1, NOW + HOUR, detail="Chat")), measured_at=NOW)
@@ -96,6 +104,13 @@ class SpentLimits(unittest.TestCase):
         title, tooltip, _ = tray_reading([claude(1, .4)], NOW + 101 * 60)
         self.assertEqual(title, "Claude out")
         self.assertIn("reset passed; awaiting reading", tooltip)
+
+    def test_passed_reset_does_not_hide_another_services_return(self):
+        codex = replace(CODEX, windows=(Window("5H", 1, NOW + 131 * 60, 5 * HOUR),))
+        title, tooltip, _ = tray_reading([claude(1, .4), codex], NOW + 101 * 60)
+        self.assertEqual(title, "2 out · back in 30m")
+        self.assertEqual(tooltip.splitlines(), ["Codex · 5H · used up · back in 30m",
+                                                "Claude Code · 5H · used up · reset passed; awaiting reading"])
 
 
 class UnreadableNearLimit(unittest.TestCase):

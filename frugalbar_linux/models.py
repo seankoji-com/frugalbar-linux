@@ -1,9 +1,9 @@
 """Published observations. Missing readings never imply unused quota."""
 
-from dataclasses import dataclass, field, replace
-from decimal import Decimal, InvalidOperation
 import math
 import time
+from dataclasses import dataclass, field, replace
+from decimal import Decimal, InvalidOperation
 
 
 @dataclass(frozen=True)
@@ -130,8 +130,8 @@ def _still_pressing(snapshot: Snapshot, window: Window, now: float) -> bool:
 def _pools(snapshot: Snapshot, now: float) -> list[_Pool]:
     windows = snapshot.windows
     flagged = [w for w in windows if w.blocked]
-    if snapshot.stale and len(flagged) > 1 and any(w.resets_at is not None and w.resets_at <= now for w in flagged):
-        # The likely cause has reset, so an old blanket flag proves nothing now.
+    if snapshot.stale and len(flagged) > 1 and any(not _still_pressing(snapshot, w, now) for w in flagged):
+        # The likely cause has reset or aged out, so an old blanket flag proves nothing now.
         windows = tuple(replace(w, blocked=False) for w in windows)
     windows = tuple(w for w in windows if (w.used is not None or w.blocked)
                     and (not snapshot.stale or _still_pressing(snapshot, w, now)))
@@ -163,7 +163,8 @@ def tray_reading(snapshots: list[Snapshot], now: float) -> tuple[str, str, str]:
     def room_line(pool):
         return f"{pool.name} · {pool.tightest.label} · {pool.left} left{last_read(pool)}"
 
-    out = sorted((p for p in pools if p.spent), key=lambda p: p.back_at or math.inf)
+    # Soonest known return first; a reset that has already passed promises nothing.
+    out = sorted((p for p in pools if p.spent), key=lambda p: p.back_at if p.back_at and p.back_at > now else math.inf)
     room = sorted((p for p in pools if not p.spent), key=lambda p: p.tightest.used, reverse=True)
     lines = []
     for pool in out:
