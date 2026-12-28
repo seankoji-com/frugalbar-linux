@@ -1,6 +1,6 @@
 """Published observations. Missing readings never imply unused quota."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 import math
 import time
@@ -128,7 +128,12 @@ def _still_pressing(snapshot: Snapshot, window: Window, now: float) -> bool:
 
 
 def _pools(snapshot: Snapshot, now: float) -> list[_Pool]:
-    windows = tuple(w for w in snapshot.windows if (w.used is not None or w.blocked)
+    windows = snapshot.windows
+    flagged = [w for w in windows if w.blocked]
+    if snapshot.stale and len(flagged) > 1 and any(w.resets_at is not None and w.resets_at <= now for w in flagged):
+        # The likely cause has reset, so an old blanket flag proves nothing now.
+        windows = tuple(replace(w, blocked=False) for w in windows)
+    windows = tuple(w for w in windows if (w.used is not None or w.blocked)
                     and (not snapshot.stale or _still_pressing(snapshot, w, now)))
     short = SHORT_NAMES.get(snapshot.provider, snapshot.name)
     read_at = snapshot.measured_at if snapshot.stale else None
@@ -169,8 +174,11 @@ def tray_reading(snapshots: list[Snapshot], now: float) -> tuple[str, str, str]:
             back = "reset passed; awaiting reading"
         else:
             back = "back in " + countdown(pool.back_at, now)
-        state = "used up" if window.used is not None and window.used >= SPENT else "blocked"
-        lines.append(f"{pool.name} · {window.label} · {state} · {back}{last_read(pool)}")
+        if window.used is not None and window.used >= SPENT:
+            state = window.label + " · used up"
+        else:  # With several flags, naming one window would be a guess.
+            state = "blocked" if len(pool.spent) > 1 else window.label + " · blocked"
+        lines.append(f"{pool.name} · {state} · {back}{last_read(pool)}")
 
     # Beside an "out", warn about a service running low, else name the one with
     # the most room to switch to, preferring services that are not themselves out.

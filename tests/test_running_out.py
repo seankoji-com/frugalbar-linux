@@ -69,7 +69,15 @@ class SpentLimits(unittest.TestCase):
                        Window("MO", .3, NOW + 400 * HOUR, blocked=True)), measured_at=NOW)
         title, tooltip, _ = tray_reading([row], NOW)
         self.assertEqual(title, "OpenCode out")
-        self.assertIn("blocked · return time unclear", tooltip)
+        self.assertEqual(tooltip, "OpenCode Go · blocked · return time unclear")
+
+    def test_old_blanket_flag_is_dropped_once_its_likely_cause_resets(self):
+        for used in (1, .98):
+            row = Snapshot("opencode", "OpenCode Go", (Window("5H", used, NOW + 20 * 60, blocked=True),
+                           Window("MO", .3, NOW + 400 * HOUR, blocked=True)), stale=True, measured_at=NOW)
+            with self.subTest(used=used):
+                self.assertEqual(tray_reading([row], NOW)[0].split(" · ")[0], "OpenCode out?")
+                self.assertEqual(tray_reading([row], NOW + 30 * 60)[2], "unknown")
 
     def test_copilot_counts_as_one_service_and_is_not_its_own_alternative(self):
         both = Snapshot("copilot", "GitHub Copilot", (Window("MO", 1, NOW + HOUR, detail="Premium"),
