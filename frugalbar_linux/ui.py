@@ -376,8 +376,10 @@ class Ledger(Gtk.Application):
                         row += 1
             self.content.pack_start(grid, False, False, 0)
         title, tooltip, level = tray_reading(snapshots, now)
-        attention = sum(s.state not in {"measured", "not_configured"} for s in snapshots)
-        self.tray.update(title, tooltip + (f" · {attention} readings need attention" if attention else ""), level)
+        unread = [s.name for s in snapshots if s.state not in {"measured", "not_configured"}]
+        if unread:
+            tooltip += "\nCannot read now: " + ", ".join(unread[:3]) + (f" and {len(unread) - 3} more" if len(unread) > 3 else "")
+        self.tray.update(title, tooltip, level)
         if self.last_attempt and not self.busy:
             self.checked.set_text("Checked " + time.strftime("%H:%M:%S", time.localtime(self.last_attempt)))
         self.content.show_all()

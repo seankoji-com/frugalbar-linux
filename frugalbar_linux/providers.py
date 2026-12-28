@@ -84,6 +84,12 @@ def fraction(value, scale=100):
     return parsed / scale if parsed is not None and 0 <= parsed <= scale else None
 
 
+def unsigned(value):
+    """Claude and Codex publish no negative usage, so one is unreadable, not unused."""
+    parsed = number(value)
+    return parsed if parsed is not None and parsed >= 0 else None
+
+
 def published_percent(label, value, reset=None, duration=None, **kwargs):
     raw = number(value)
     used = min(max(raw / 100, 0), 1) if raw is not None else None
@@ -167,19 +173,23 @@ def parse(provider, data):
     """Return published windows, balances and optional plan, with no I/O."""
     windows, balances, plan = [], [], ''
     if provider == 'claude':
-        for key, label, duration in [('five_hour', '5H', 18000), ('seven_day', 'WK', 604800)]:
-            row = obj(data.get(key))
-            value = number(row.get('utilization'))
-            # Match the original adapter's mixed percent/fraction convention.
-            used = fraction(value, 100) if value is not None and value > 1 else fraction(value, 1)
-            windows.append(window(label, used, row.get('resets_at'), duration))
+        rows = [(obj(data.get(key)), label, duration) for key, label, duration in
+                [('five_hour', '5H', 18000), ('seven_day', 'WK', 604800)]]
+        values = [number(row.get('utilization')) for row, _, _ in rows]
+        # Match the original adapter's mixed percent/fraction convention. Exactly 1
+        # fits both scales: it is 1% unless its sibling is visibly a fraction.
+        one_is_full = any(value is not None and 0 < value < 1 for value in values)
+        for (row, label, duration), value in zip(rows, values):
+            if value is not None and (value < 1 or value == 1 and one_is_full):
+                value *= 100
+            windows.append(published_percent(label, unsigned(value), row.get('resets_at'), duration))
     elif provider == 'openai':
         limits = obj(data.get('rate_limit'))
         for key in ('primary_window', 'secondary_window'):
             row = obj(limits.get(key))
             duration = number(row.get('limit_window_seconds'))
             label = '5H' if duration == 18000 else 'WK' if duration == 604800 else key.replace('_window', '').upper()
-            windows.append(window(label, fraction(row.get('used_percent')), row.get('reset_at'), duration))
+            windows.append(published_percent(label, unsigned(row.get('used_percent')), row.get('reset_at'), duration))
         credits = obj(data.get('credits'))
         credit_text = credits.get('balance')
         if (credits.get('unlimited') is not True and credits.get('has_credits') is not False
@@ -202,6 +212,12 @@ def parse(provider, data):
             percent = fraction(row.get('percent_remaining'))
             used = 1 - percent if percent is not None else (max(0, 1 - remaining / limit)
                 if remaining is not None and remaining >= 0 and limit is not None and limit > 0 else None)
+            left = number(row.get('percent_remaining'))
+            if left is None and remaining is not None and remaining < 0 and limit is not None and limit > 0:
+                left = 100 * remaining / limit
+            if left is not None and left < 0:  # Past the allowance, not unknown.
+                windows.append(published_percent('MO', 100 - left, data.get('quota_reset_date'), detail=label))
+                continue
             windows.append(window('MO', used, data.get('quota_reset_date'), detail=label))
         plan = text(data.get('copilot_plan'))
     elif provider == 'deepseek':
