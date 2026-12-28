@@ -53,7 +53,9 @@ class SpentLimits(unittest.TestCase):
         roomy = replace(CODEX, provider="grok", name="Grok", windows=(Window("WK", .05, NOW + HOUR),))
         self.assertEqual(tray_reading([claude(1, .4), CODEX, roomy], NOW)[0], "Claude out · Grok 95%")
         low = replace(CODEX, windows=(Window("5H", .9, NOW + HOUR),))
-        self.assertEqual(tray_reading([claude(1, .4), low, roomy], NOW)[0], "Claude out · Codex 10%")
+        self.assertEqual(tray_reading([claude(1, .4), low, roomy], NOW)[0], "Claude out · Codex low 10%")
+        self.assertEqual([line.split(" · ")[0] for line in tray_reading([claude(1, .4), low, roomy], NOW)[1].splitlines()],
+                         ["Claude Code", "Codex", "Grok"])
 
     def test_measured_cause_outranks_a_blanket_blocked_flag(self):
         row = Snapshot("opencode", "OpenCode Go", (Window("5H", 1, NOW + 20 * 60, blocked=True),
@@ -62,11 +64,25 @@ class SpentLimits(unittest.TestCase):
         self.assertEqual(title, "OpenCode out · back in 20m")
         self.assertEqual(tooltip, "OpenCode Go · 5H · used up · back in 20m")
 
+    def test_blanket_blocked_flags_promise_no_return_time(self):
+        row = Snapshot("opencode", "OpenCode Go", (Window("5H", .4, NOW + 20 * 60, blocked=True),
+                       Window("MO", .3, NOW + 400 * HOUR, blocked=True)), measured_at=NOW)
+        title, tooltip, _ = tray_reading([row], NOW)
+        self.assertEqual(title, "OpenCode out")
+        self.assertIn("blocked · return time unclear", tooltip)
+
+    def test_copilot_counts_as_one_service_and_is_not_its_own_alternative(self):
+        both = Snapshot("copilot", "GitHub Copilot", (Window("MO", 1, NOW + HOUR, detail="Premium"),
+                        Window("MO", 1, NOW + HOUR, detail="Chat")), measured_at=NOW)
+        self.assertEqual(tray_reading([both], NOW)[0], "Copilot out · back in 1h 0m")
+        chat = replace(both, windows=(both.windows[0], Window("MO", .02, NOW + HOUR, detail="Chat")))
+        self.assertEqual(tray_reading([chat, CODEX], NOW)[0], "Copilot Premium out · Codex 60%")
+
     def test_long_tooltip_is_capped_and_keeps_the_named_service(self):
         spent = [Snapshot(f"p{i}", f"Service {i}", (Window("5H", 1, NOW + HOUR + i),), measured_at=NOW) for i in range(6)]
         title, tooltip, _ = tray_reading([*spent, CODEX], NOW)
         self.assertEqual(title, "6 out · Codex 60%")
-        self.assertEqual(tooltip.splitlines()[2:], ["Codex · WK · 60% left", "4 more out or running low"])
+        self.assertEqual(tooltip.splitlines()[2:], ["Codex · WK · 60% left", "4 more in the window"])
 
     def test_passed_reset_does_not_promise_a_return(self):
         title, tooltip, _ = tray_reading([claude(1, .4)], NOW + 101 * 60)
@@ -84,12 +100,20 @@ class UnreadableNearLimit(unittest.TestCase):
 
     def test_spent_then_unreadable_is_still_out(self):
         self.assertEqual(tray_reading([claude(1, .4, stale=True, state="rate_limited"), CODEX], NOW)[0::2],
-                         ("Claude out · Codex 60%", "critical"))
+                         ("Claude out? · Codex 60%", "critical"))
 
     def test_unpublished_reset_expires_after_one_full_window(self):
         row = Snapshot("claude", "Claude Code", (Window("5H", .96, None, 5 * HOUR),), stale=True, measured_at=NOW)
         self.assertEqual(tray_reading([row], NOW + 4 * HOUR)[2], "critical")
         self.assertEqual(tray_reading([row], NOW + 5 * HOUR)[2], "unknown")
+
+    def test_old_warning_with_no_length_or_reset_still_expires(self):
+        row = Snapshot("devpass", "DevPass", (Window("MO", .97),), stale=True, measured_at=NOW)
+        title, tooltip, level = tray_reading([row], NOW + 30 * 24 * HOUR)
+        self.assertEqual((title, level), ("DevPass 3%?", "critical"))
+        self.assertRegex(tooltip, r"last read \d\d \w{3} ")
+        self.assertRegex(tray_reading([row], NOW + 24 * HOUR)[1], r"last read \w{3} \d\d:")
+        self.assertEqual(tray_reading([row], NOW + 32 * 24 * HOUR)[2], "unknown")
 
     def test_healthy_old_reading_never_makes_a_green_tray(self):
         self.assertEqual(tray_reading([claude(.1, .2, stale=True)], NOW)[2], "unknown")
@@ -103,7 +127,8 @@ class PublishedPercentages(unittest.TestCase):
     def test_over_one_hundred_is_exhausted_not_missing(self):
         fixtures = (("claude", {"five_hour": {"utilization": 104}}),
                     ("openai", {"rate_limit": {"primary_window": {"used_percent": 104, "limit_window_seconds": 18000}}}),
-                    ("copilot", {"quota_snapshots": {"premium_interactions": {"entitlement": 300, "remaining": -12, "percent_remaining": -4}}}))
+                    ("copilot", {"quota_snapshots": {"premium_interactions": {"entitlement": 300, "remaining": -12, "percent_remaining": -4}}}),
+                    ("copilot", {"quota_snapshots": {"premium_interactions": {"entitlement": 300, "remaining": -12}}}))
         for provider, data in fixtures:
             with self.subTest(provider=provider):
                 window = providers.parse(provider, data)[0][0]

@@ -92,8 +92,8 @@ class DisplaySemantics(unittest.TestCase):
                   Snapshot("githubRest", "GitHub", (Window("1H", .98),)),
                   Snapshot("deepseek", "DeepSeek", balances=(Balance("10.01", "USD"),))]
         title, tooltip, level = tray_reading(values, 1000)
-        self.assertEqual(title, "Gemini out · Claude 18%")
-        self.assertEqual(tooltip.splitlines(), ["Gemini · 5H · used up · reset not published", "Claude · 5H · 18% left"])
+        self.assertEqual(title, "Gemini out · Claude low 18%")
+        self.assertEqual(tooltip.splitlines(), ["Gemini · 5H · used up · return time not published", "Claude · 5H · 18% left"])
         self.assertEqual(level, "critical")
 
     def test_pace_requires_both_published_length_and_future_reset(self):

@@ -79,43 +79,52 @@ TOOLTIP_LINES = 4
 SHORT_NAMES = {"claude": "Claude", "openai": "Codex", "gemini": "Gemini",
                "antigravityArgon": "Argon",  # Antigravity Claude keeps its full name.
                "opencode": "OpenCode", "copilot": "Copilot"}
+# Only for ageing out an old warning when the vendor published no reset.
+USUAL_LENGTH = {"1H": 3600, "5H": 18000, "1D": 86400, "WK": 604800}
+MONTH = 31 * 86400
 
 
 @dataclass(frozen=True)
 class _Pool:
     """Windows that must all have room before this allowance can be used."""
+    service: str
     name: str
     short: str
     windows: tuple[Window, ...]
     read_at: float | None  # Set only for a last-known reading.
 
     @property
-    def spent(self) -> tuple[Window, ...]:
-        return tuple(w for w in self.windows if w.blocked or w.used is not None and w.used >= SPENT)
+    def spent(self) -> list[Window]:
+        """Windows holding it out. A vendor can flag every window blocked while
+        one is the cause, so a measurably used-up window outranks the flag."""
+        used_up = [w for w in self.windows if w.used is not None and w.used >= SPENT]
+        return used_up or [w for w in self.windows if w.blocked]
 
     @property
     def tightest(self) -> Window:
         return max(self.windows, key=lambda w: w.used or 0)
 
     @property
-    def holding(self) -> Window:
-        """The spent window that keeps it out longest. An unknown reset wins.
+    def back_at(self) -> float | None:
+        """When every window holding it out has reset, if that can be known."""
+        resets = [w.resets_at for w in self.spent]
+        measured = any(w.used is not None and w.used >= SPENT for w in self.spent)
+        # Several blocked flags with no measured cause do not say which one matters.
+        return None if None in resets or len(resets) > 1 and not measured else max(resets)
 
-        A vendor can flag every window blocked while one is the cause, so a window
-        that is measurably used up outranks one that only carries the flag.
-        """
-        used_up = [w for w in self.spent if w.used is not None and w.used >= SPENT]
-        return max(used_up or self.spent, key=lambda w: w.resets_at or math.inf)
+    @property
+    def left(self) -> str:
+        return f"{(1 - self.tightest.used) * 100:.0f}%"
 
 
 def _still_pressing(snapshot: Snapshot, window: Window, now: float) -> bool:
     """A failed read refunds nothing: known pressure stands until the window resets."""
     if urgency(window, now) == "normal":
         return False
-    end = window.resets_at
-    if end is None and window.duration and snapshot.measured_at:
-        end = snapshot.measured_at + window.duration
-    return end is None or end > now
+    if window.resets_at is not None:
+        return window.resets_at > now
+    length = window.duration or USUAL_LENGTH.get(window.label, MONTH)
+    return snapshot.measured_at is not None and snapshot.measured_at + length > now
 
 
 def _pools(snapshot: Snapshot, now: float) -> list[_Pool]:
@@ -124,9 +133,9 @@ def _pools(snapshot: Snapshot, now: float) -> list[_Pool]:
     short = SHORT_NAMES.get(snapshot.provider, snapshot.name)
     read_at = snapshot.measured_at if snapshot.stale else None
     if snapshot.provider == "copilot":  # Premium and chat run out independently.
-        return [_Pool(f"{snapshot.name} {w.detail}".strip(), f"{short} {w.detail}".strip(), (w,), read_at)
+        return [_Pool(short, f"{snapshot.name} {w.detail}".strip(), f"{short} {w.detail}".strip(), (w,), read_at)
                 for w in windows]
-    return [_Pool(snapshot.name, short, windows, read_at)] if windows else []
+    return [_Pool(short, snapshot.name, short, windows, read_at)] if windows else []
 
 
 def tray_reading(snapshots: list[Snapshot], now: float) -> tuple[str, str, str]:
@@ -142,46 +151,55 @@ def tray_reading(snapshots: list[Snapshot], now: float) -> tuple[str, str, str]:
     def last_read(pool):
         if pool.read_at is None:
             return ""
-        day = "%a " if now - pool.read_at > 43200 else ""
+        age = now - pool.read_at
+        day = "%d %b " if age > 6 * 86400 else "%a " if age > 43200 else ""
         return time.strftime(f" · last read {day}%H:%M", time.localtime(pool.read_at))
 
-    out = sorted((p for p in pools if p.spent), key=lambda p: p.holding.resets_at or math.inf)
+    def room_line(pool):
+        return f"{pool.name} · {pool.tightest.label} · {pool.left} left{last_read(pool)}"
+
+    out = sorted((p for p in pools if p.spent), key=lambda p: p.back_at or math.inf)
     room = sorted((p for p in pools if not p.spent), key=lambda p: p.tightest.used, reverse=True)
     lines = []
     for pool in out:
-        window = pool.holding
-        waiting = window.resets_at is not None and window.resets_at > now
-        back = countdown(window.resets_at, now)
-        back = "back in " + back if waiting else back[0].lower() + back[1:]
+        window = max(pool.spent, key=lambda w: w.resets_at or math.inf)
+        if pool.back_at is None:
+            back = "return time not published" if window.resets_at is None else "return time unclear"
+        elif pool.back_at <= now:
+            back = "reset passed; awaiting reading"
+        else:
+            back = "back in " + countdown(pool.back_at, now)
         state = "used up" if window.used is not None and window.used >= SPENT else "blocked"
         lines.append(f"{pool.name} · {window.label} · {state} · {back}{last_read(pool)}")
 
-    def room_line(pool):
-        window = pool.tightest
-        return f"{pool.name} · {window.label} · {(1 - window.used) * 100:.0f}% left{last_read(pool)}"
-
-    # Warn about the next one running low. With none low, beside an "out" the
-    # useful name is the one to switch to, so show the most room instead.
+    # Beside an "out", warn about a service running low, else name the one with
+    # the most room to switch to, preferring services that are not themselves out.
+    services_out = {p.service for p in out}
     low = [p for p in room if urgency(p.tightest, now) != "normal"]
-    best = low[0] if low else room[-1] if out and room else room[0] if room else None
+    fine = [p for p in room if p not in low]
+    roomiest = ([p for p in fine if p.service not in services_out] or fine or [None])[-1]
+    best = low[0] if low else roomiest if out else room[0] if room else None
     if best:
         lines.append(room_line(best))
+    if out and low and roomiest:
+        lines.append(room_line(roomiest))
     lines += [room_line(p) for p in low if p is not best]
     if len(lines) > TOOLTIP_LINES:
         kept = lines[:TOOLTIP_LINES - 1]
         if best and room_line(best) not in kept:
             kept[-1] = room_line(best)
-        lines = [*kept, f"{len(lines) - len(kept)} more out or running low"]
-    left = f"{(1 - best.tightest.used) * 100:.0f}%" + ("?" if best.read_at is not None else "") if best else ""
+        lines = [*kept, f"{len(lines) - len(kept)} more in the window"]
+
+    old = "?" if best and best.read_at is not None else ""
     if not out:
-        title = f"{best.short if best.read_at is not None else best.tightest.label} {left}"
-    else:
-        title = f"{out[0].short} out" if len(out) == 1 else f"{len(out)} out"
-        soonest = out[0].holding.resets_at
-        if best:
-            title += f" · {best.short} {left}"
-        elif soonest is not None and soonest > now:
-            title += " · back in " + countdown(soonest, now)
+        return f"{best.short if old else best.tightest.label} {best.left}{old}", "\n".join(lines), level
+    who = out[0].short if len(out) == 1 else out[0].service
+    title = (f"{who} out" if len(services_out) == 1 else f"{len(services_out)} out") \
+        + ("?" if any(p.read_at is not None for p in out) else "")
+    if best:
+        title += f" · {best.short} {'low ' if low else ''}{best.left}{old}"
+    elif out[0].back_at is not None and out[0].back_at > now:
+        title += " · back in " + countdown(out[0].back_at, now)
     return title, "\n".join(lines), level
 
 

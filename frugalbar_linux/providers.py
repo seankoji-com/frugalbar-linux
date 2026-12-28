@@ -213,6 +213,8 @@ def parse(provider, data):
             used = 1 - percent if percent is not None else (max(0, 1 - remaining / limit)
                 if remaining is not None and remaining >= 0 and limit is not None and limit > 0 else None)
             left = number(row.get('percent_remaining'))
+            if left is None and remaining is not None and remaining < 0 and limit is not None and limit > 0:
+                left = 100 * remaining / limit
             if left is not None and left < 0:  # Past the allowance, not unknown.
                 windows.append(published_percent('MO', 100 - left, data.get('quota_reset_date'), detail=label))
                 continue
